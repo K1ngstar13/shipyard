@@ -5,6 +5,7 @@ import ARKit
 import SceneKit
 import CoreImage
 import ReplayKit
+import AudioToolbox
 
 /// Capacitor plugin: the live, world-anchored AR putt line.
 ///
@@ -37,7 +38,26 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         CAPPluginMethod(name: "pin", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "recStart", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "recStop", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "buzz", returnType: CAPPluginReturnPromise),
     ]
+
+    // MARK: a buzz in the hand
+
+    /// A step of a scan is done (or the scan is): felt in the hand, so the screen needn't be read
+    /// in the rain. `strong`: the long buzz (the scan is complete); otherwise a short double tap.
+    @objc func buzz(_ call: CAPPluginCall) {
+        let strong = call.getBool("strong") ?? false
+        DispatchQueue.main.async {
+            if strong {
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+            } else {
+                let g = UINotificationFeedbackGenerator()
+                g.prepare()
+                g.notificationOccurred(.success)
+            }
+            call.resolve()
+        }
+    }
 
     // MARK: record the AR view (the real putt with the line on it)
 
