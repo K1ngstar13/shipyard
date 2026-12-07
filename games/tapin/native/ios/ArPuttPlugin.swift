@@ -36,6 +36,9 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         CAPPluginMethod(name: "depth", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setScene", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "pin", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "anchorAt", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "anchorClear", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "relocalize", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "recStart", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "recStop", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "buzz", returnType: CAPPluginReturnPromise),
@@ -135,6 +138,12 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
     /// scene frame → current world, and back
     private var delta = matrix_identity_float4x4
     private var deltaInv = matrix_identity_float4x4
+    // The whole-green scan's anchors (0.14.5): one on the cup, one on the ball at START. Nothing is
+    // pinned to them (the scene stays as it is: that is `pin`, Live AR's); each status says where
+    // ARKit has them now, in the scene, and in which of the phone's maps (`mapEpoch`) each was set
+    // down. ARKit moves anchors when it corrects its map; the web layer moves the scan with them
+    // (src/ar/lock.ts), and goes by them only while they're in the present map. (JS: anchorAt, anchorClear.)
+    private var locks: [String: (anchor: ARAnchor, epoch: Int)] = [:]
 
     // Has the phone's map of the world restarted? Counted up when the session is interrupted (the
     // app left the screen, a call), when it fails, and when the camera's position jumps further in
@@ -170,6 +179,19 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
     private var interruptTime: TimeInterval = 0
     private static let carryGap: TimeInterval = 1.0
     private static let carryGapInterrupted: TimeInterval = 6.0
+    // Finding its place again (0.14.5; the whole-green scan only, which turns it on: `relocalize`).
+    // After an interruption ARKit can look for the map it had instead of starting a new one, but
+    // only if it's asked to (sessionShouldAttemptRelocalization; until 0.14.5 it never was, so
+    // every screenshot started a new map and the scene was carried across on a guess). When it
+    // finds it, everything is exactly where it was: nothing is carried or guessed, `mapEpoch`
+    // doesn't change, and the scan's anchors hold. While it looks, where it says the camera is
+    // means nothing, so there is no jump check. Not found in `relocGiveUp` seconds: its map starts
+    // over and that counts as lost (the scan then asks for the cup and the ball again). Off for
+    // everything else: Live AR and the scan round the cup go on exactly as before.
+    private var relocalizeOn = false
+    private var relocSince: TimeInterval = 0
+    private var relocalized = 0
+    private static let relocGiveUp: TimeInterval = 8.0
 
     // MARK: lifecycle
 
@@ -249,6 +271,7 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         pinDrift = 0
         delta = matrix_identity_float4x4
         deltaInv = matrix_identity_float4x4
+        locks = [:]
         mapEpoch = 0
         everNormal = false
         lastCamScene = nil
@@ -259,6 +282,9 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         noCarry = false
         interrupted = false
         interruptCam = nil
+        relocalizeOn = false
+        relocSince = 0
+        relocalized = 0
         interruptTime = 0
         cams = []
         if let web = bridge?.webView {
@@ -297,6 +323,10 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
     public func sessionInterruptionEnded(_ session: ARSession) {
     }
 
+    public func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool {
+        return relocalizeOn
+    }
+
     public func session(_ session: ARSession, didFailWithError error: Error) {
         mapEpoch += 1
         lostCount += 1
@@ -307,6 +337,32 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         let t = frame.timestamp
         var isInit = false
         if case .limited(let why0) = frame.camera.trackingState, case .initializing = why0 { isInit = true }
+        // Looking for its old map (see `relocalizeOn`): give up after a while; note when it's found.
+        var isReloc = false
+        if case .limited(let why1) = frame.camera.trackingState, case .relocalizing = why1 { isReloc = true }
+        var justFound = false
+        if relocalizeOn {
+            if isReloc {
+                if relocSince == 0 { relocSince = t }
+                if t - relocSince > ArPuttPlugin.relocGiveUp, let v = sceneView, let cfg = v.session.configuration {
+                    relocSince = 0
+                    lostCount += 1
+                    noCarry = true
+                    mapEpoch += 1
+                    DispatchQueue.main.async { v.session.run(cfg, options: [.resetTracking]) }
+                }
+            } else if relocSince != 0 {
+                relocSince = 0
+                if case .normal = frame.camera.trackingState {
+                    // found: the camera is in the old map again, wherever it was walked meanwhile
+                    relocalized += 1
+                    justFound = true
+                    interrupted = false
+                    interruptCam = nil
+                }
+            }
+        }
+        let looking = relocalizeOn && isReloc
         if let a = pinAnchor, let cur = frame.anchors.first(where: { $0.identifier == a.identifier }) {
             let d = simd_mul(cur.transform, simd_inverse(pin0))
             delta = d
@@ -322,7 +378,7 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         // (after an interruption: against the last picture before it, however many have come since)
         let refCam: simd_float4x4? = interrupted ? (interruptCam ?? lastCamScene) : lastCamScene
         let refTime: TimeInterval = interrupted ? interruptTime : lastFrameTime
-        if everNormal, let was = refCam {
+        if everNormal, !looking, !justFound, let was = refCam {
             let gap = t - refTime
             let dt = Float(max(0.0, min(1.0, gap)))
             let a = was.columns.3
@@ -377,9 +433,12 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
             interrupted = false
             interruptCam = nil
         }
-        lastCamScene = camScene
-        lastWasInit = isInit
-        lastFrameTime = t
+        // (while it looks for its old map, the last picture before stays the one to measure against)
+        if !looking {
+            lastCamScene = camScene
+            lastWasInit = isInit
+            lastFrameTime = t
+        }
         if t - lastStatusT > 0.4 {
             lastStatusT = t
             let m = frame.camera.transform
@@ -422,12 +481,20 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
             // where the camera points, in the pinned scene frame (east, north): for the scan map's arrow
             let fw = simd_mul(deltaInv, SIMD4<Float>(-m.columns.2.x, -m.columns.2.y, -m.columns.2.z, 0))
             let drift = pinDrift
+            // the scan's anchors, where ARKit has them now (in the scene)
+            var lockList: [[String: Any]] = []
+            for (lockId, l) in locks {
+                let tr = frame.anchors.first(where: { $0.identifier == l.anchor.identifier })?.transform ?? l.anchor.transform
+                let p = simd_mul(deltaInv, tr.columns.3)
+                lockList.append(["id": lockId, "e": Double(p.x), "n": Double(-p.z), "u": Double(p.y), "epoch": l.epoch])
+            }
             notifyListeners("status", data: [
                 "tracking": state, "reason": reason, "lidar": hasLidar, "meshes": meshes,
                 "e": Double(cp.x), "n": Double(-cp.z), "u": Double(cp.y),
                 "pitchDown": Double(pitchDown), "drift": Double(drift), "pinned": pinAnchor != nil,
                 "fe": Double(fw.x), "fn": Double(-fw.z),
                 "why": why, "epoch": mapEpoch, "light": light, "carried": carried, "lost": lostCount,
+                "locks": lockList, "relocalized": relocalized, "looking": looking,
             ])
         }
 
@@ -492,6 +559,50 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
             self.pinWorld0 = SIMD3<Float>(world.columns.3.x, world.columns.3.y, world.columns.3.z)
             self.pinDrift = 0
             call.resolve(["pinned": true, "new": true])
+        }
+    }
+
+    /// The whole-green scan (0.14.5): an anchor of ARKit's own on this spot of the scene, under this
+    /// name (a new one takes the old one's place). Nothing is pinned to it: its place is only
+    /// reported, in every status (`locks`).
+    @objc func anchorAt(_ call: CAPPluginCall) {
+        guard let id = call.getString("id") else { call.reject("Which lock?"); return }
+        let e = Float(call.getDouble("e") ?? 0)
+        let n = Float(call.getDouble("n") ?? 0)
+        let u = Float(call.getDouble("u") ?? 0)
+        DispatchQueue.main.async {
+            guard let v = self.sceneView else { call.reject("AR isn't running"); return }
+            if let old = self.locks[id] { v.session.remove(anchor: old.anchor) }
+            var t = matrix_identity_float4x4
+            t.columns.3 = SIMD4<Float>(e, u, -n, 1)
+            let a = ARAnchor(name: "tapin-lock-\(id)", transform: simd_mul(self.delta, t))
+            v.session.add(anchor: a)
+            self.locks[id] = (anchor: a, epoch: self.mapEpoch)
+            call.resolve(["locked": true, "epoch": self.mapEpoch])
+        }
+    }
+
+    /// The whole-green scan (0.14.5): after an interruption, look for the map it had (on) instead of
+    /// starting a new one (see `relocalizeOn`). Off again when AR stops.
+    @objc func relocalize(_ call: CAPPluginCall) {
+        let on = call.getBool("on") ?? false
+        DispatchQueue.main.async {
+            self.relocalizeOn = on
+            self.relocSince = 0
+            call.resolve(["on": on])
+        }
+    }
+
+    /// Take the scan's anchors away: the one named, or all of them.
+    @objc func anchorClear(_ call: CAPPluginCall) {
+        let id = call.getString("id")
+        DispatchQueue.main.async {
+            let v = self.sceneView
+            for (k, l) in self.locks where id == nil || k == id {
+                v?.session.remove(anchor: l.anchor)
+                self.locks[k] = nil
+            }
+            call.resolve()
         }
     }
 
