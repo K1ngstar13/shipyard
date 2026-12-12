@@ -6,6 +6,7 @@ import SceneKit
 import CoreImage
 import ReplayKit
 import AudioToolbox
+import CoreMotion
 
 /// Capacitor plugin: the live, world-anchored AR putt line.
 ///
@@ -42,6 +43,14 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         CAPPluginMethod(name: "recStart", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "recStop", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "buzz", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "diagStart", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "diagStop", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "diagStatus", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "diagNote", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "diagList", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "diagAddFile", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "diagExport", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "diagDelete", returnType: CAPPluginReturnPromise),
     ]
 
     // MARK: a buzz in the hand
@@ -193,6 +202,303 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
     private var relocalized = 0
     private static let relocGiveUp: TimeInterval = 8.0
 
+    // MARK: the raw LiDAR recording (0.14.7; DiagRecorder.swift writes it, src/ar/rawRec.ts reads it)
+
+    // Off unless the web layer turns it on (the Accuracy lab's switch, for a whole-green scan or a
+    // Scan verification). While on: every depth picture the scan asks for (`depth`) is kept as the
+    // sensor gave it, with its confidence map, the camera's pose and lens numbers; the phone's pose
+    // at every camera frame; the motion sensors; and notes of what the app did. Nothing about how a
+    // picture is read or a scan is made changes: the recorder only copies what's already there.
+    // The files are in the app's Documents ("Tap-In recordings/<name>/"), so they also show in the
+    // Files app (On My iPhone › Tap-In), and are left out of the phone's backups.
+    private var diag: DiagRecorder?
+    private let diagMotion = CMMotionManager()
+    private let diagMotionQ = OperationQueue()
+    /// why the last recording stopped ("" while one is on, or if it was stopped by the app)
+    private var diagWhy = ""
+    private var diagFreeT: TimeInterval = 0
+    /// recording stops by itself when the phone has less room than this left, bytes
+    private static let diagMinFree: Int64 = 500_000_000
+
+    private static func diagRoot() -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("Tap-In recordings", isDirectory: true)
+    }
+
+    /// room left on the phone, bytes (−1: couldn't be told)
+    private static func diagFree() -> Int64 {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        if let v = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]), let n = v.volumeAvailableCapacityForImportantUsage { return n }
+        return -1
+    }
+
+    /// A recording's name is a folder and part of its files' names: letters, digits, - and _ only.
+    private static func diagId(_ s: String) -> String {
+        var out = ""
+        for ch in s.unicodeScalars where out.count < 60 {
+            if CharacterSet.alphanumerics.contains(ch) || ch == "-" || ch == "_" { out.unicodeScalars.append(ch) }
+        }
+        return out.isEmpty ? "recording" : out
+    }
+
+    /// A file's name inside a recording's folder: the same, with dots (never first, never two together).
+    private static func diagFile(_ s: String) -> String {
+        var out = ""
+        var lastDot = true
+        for ch in s.unicodeScalars where out.count < 80 {
+            if ch == "." {
+                if !lastDot { out.unicodeScalars.append(ch) }
+                lastDot = true
+            } else if CharacterSet.alphanumerics.contains(ch) || ch == "-" || ch == "_" {
+                out.unicodeScalars.append(ch)
+                lastDot = false
+            }
+        }
+        return out.isEmpty ? "file.txt" : out
+    }
+
+    private static func diagCols(_ m: simd_float4x4) -> [Float] {
+        let c = m.columns
+        return [c.0.x, c.0.y, c.0.z, c.0.w, c.1.x, c.1.y, c.1.z, c.1.w, c.2.x, c.2.y, c.2.z, c.2.w, c.3.x, c.3.y, c.3.z, c.3.w]
+    }
+
+    /// tracking (0 none, 1 limited, 2 normal) and, when limited, why (1 starting, 2 finding its place, 3 moving too fast, 4 too little to see, 5 other)
+    private static func diagTracking(_ s: ARCamera.TrackingState) -> (UInt8, UInt8) {
+        switch s {
+        case .normal: return (2, 0)
+        case .notAvailable: return (0, 0)
+        case .limited(let why):
+            switch why {
+            case .initializing: return (1, 1)
+            case .relocalizing: return (1, 2)
+            case .excessiveMotion: return (1, 3)
+            case .insufficientFeatures: return (1, 4)
+            @unknown default: return (1, 5)
+            }
+        }
+    }
+
+    /// Stops the recording, if one is on. Returns what was kept.
+    @discardableResult
+    private func diagEnd(why: String) -> [String: Any]? {
+        guard let r = diag else { return nil }
+        diagMotion.stopDeviceMotionUpdates()
+        diag = nil
+        diagWhy = why
+        return r.stop()
+    }
+
+    @objc func diagStart(_ call: CAPPluginCall) {
+        let id = Self.diagId(call.getString("id") ?? "")
+        let note = call.getString("note") ?? ""
+        let app = call.getString("app") ?? ""
+        DispatchQueue.main.async {
+            self.diagEnd(why: "")
+            let free = Self.diagFree()
+            if free >= 0 && free < 2 * Self.diagMinFree {
+                call.reject("Not enough room on the phone to record (\(free / 1_000_000) MB free)")
+                return
+            }
+            var root = Self.diagRoot()
+            try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            var rv = URLResourceValues()
+            rv.isExcludedFromBackup = true
+            try? root.setResourceValues(rv)
+            var sys = utsname()
+            uname(&sys)
+            let model = Mirror(reflecting: sys.machine).children.reduce("") { acc, el -> String in
+                guard let v = el.value as? Int8, v != 0 else { return acc }
+                return acc + String(UnicodeScalar(UInt8(v)))
+            }
+            let head: [String: Any] = [
+                "v": 1, "id": id, "t0": ProcessInfo.processInfo.systemUptime, "wall": Date().timeIntervalSince1970,
+                "depthUnitM": DiagRecorder.depthUnit, "device": model, "os": UIDevice.current.systemVersion, "app": app, "note": note,
+            ]
+            guard let r = DiagRecorder(dir: root.appendingPathComponent(id, isDirectory: true), id: id, head: head) else {
+                call.reject("Couldn't start the recording")
+                return
+            }
+            self.diag = r
+            self.diagWhy = ""
+            self.diagFreeT = 0
+            // the motion sensors, 100 times a second (the same clock as the camera's frames)
+            if self.diagMotion.isDeviceMotionAvailable {
+                self.diagMotion.deviceMotionUpdateInterval = 1.0 / 100.0
+                self.diagMotion.startDeviceMotionUpdates(to: self.diagMotionQ) { m, _ in
+                    guard let m = m else { return }
+                    let a = m.attitude.quaternion
+                    let w = m.rotationRate
+                    let g = m.gravity
+                    let u = m.userAcceleration
+                    r.motion(t: m.timestamp, v: [
+                        Float(a.x), Float(a.y), Float(a.z), Float(a.w),
+                        Float(w.x), Float(w.y), Float(w.z),
+                        Float(g.x), Float(g.y), Float(g.z),
+                        Float(u.x), Float(u.y), Float(u.z),
+                    ])
+                }
+            }
+            call.resolve(["on": true, "id": id, "freeBytes": Double(free)])
+        }
+    }
+
+    @objc func diagStop(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            var s: [String: Any] = self.diagEnd(why: "") ?? [:]
+            s["on"] = false
+            s["freeBytes"] = Double(Self.diagFree())
+            call.resolve(s)
+        }
+    }
+
+    @objc func diagStatus(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            var s: [String: Any] = self.diag?.stats ?? [:]
+            s["on"] = self.diag != nil
+            s["why"] = self.diagWhy
+            s["freeBytes"] = Double(Self.diagFree())
+            call.resolve(s)
+        }
+    }
+
+    /// Something the app did (a cup marked, a correction, a step begun), as JSON, into the recording.
+    @objc func diagNote(_ call: CAPPluginCall) {
+        let json = call.getString("json") ?? ""
+        DispatchQueue.main.async {
+            if let r = self.diag, !json.isEmpty { r.note(t: ProcessInfo.processInfo.systemUptime, json: json) }
+            call.resolve()
+        }
+    }
+
+    /// The recordings on the phone, newest first.
+    @objc func diagList(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            let cur = self.diag?.id ?? ""
+            DispatchQueue.global(qos: .utility).async {
+                let fm = FileManager.default
+                var out: [[String: Any]] = []
+                let dirs = (try? fm.contentsOfDirectory(at: Self.diagRoot(), includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])) ?? []
+                for d in dirs {
+                    var isDir: ObjCBool = false
+                    guard fm.fileExists(atPath: d.path, isDirectory: &isDir), isDir.boolValue else { continue }
+                    let files = (try? fm.contentsOfDirectory(at: d, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? []
+                    var bytes = 0
+                    var parts = 0
+                    for f in files {
+                        bytes += (try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                        if f.pathExtension == "tprec" { parts += 1 }
+                    }
+                    let made = (try? d.resourceValues(forKeys: [.creationDateKey]))?.creationDate?.timeIntervalSince1970 ?? 0
+                    out.append(["id": d.lastPathComponent, "bytes": bytes, "files": files.count, "parts": parts, "when": made, "on": d.lastPathComponent == cur])
+                }
+                out.sort { (($0["when"] as? Double) ?? 0) > (($1["when"] as? Double) ?? 0) }
+                call.resolve(["list": out, "freeBytes": Double(Self.diagFree())])
+            }
+        }
+    }
+
+    /// A file from the web layer into a recording's folder (the scan's own record, the report, the map), so one send carries everything.
+    @objc func diagAddFile(_ call: CAPPluginCall) {
+        let id = Self.diagId(call.getString("id") ?? "")
+        let name = Self.diagFile(call.getString("name") ?? "")
+        let text = call.getString("text")
+        let b64 = call.getString("base64")
+        DispatchQueue.global(qos: .utility).async {
+            let dir = Self.diagRoot().appendingPathComponent(id, isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var data: Data?
+            if let t = text { data = t.data(using: .utf8) } else if let b = b64 { data = Data(base64Encoded: b) }
+            guard let d = data else { call.reject("Nothing to write"); return }
+            do {
+                try d.write(to: dir.appendingPathComponent(name), options: .atomic)
+                call.resolve(["bytes": d.count])
+            } catch {
+                call.reject(error.localizedDescription)
+            }
+        }
+    }
+
+    /// Everything in a recording's folder to the iPhone's share sheet, in one go.
+    @objc func diagExport(_ call: CAPPluginCall) {
+        let id = Self.diagId(call.getString("id") ?? "")
+        DispatchQueue.main.async {
+            // (a recording still being made is closed first: its files are then whole)
+            if self.diag?.id == id { self.diagEnd(why: "sent") }
+            let dir = Self.diagRoot().appendingPathComponent(id, isDirectory: true)
+            let found = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? []
+            let files = found.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            guard !files.isEmpty, let vc = self.bridge?.viewController else { call.reject("Nothing recorded to send"); return }
+            var bytes = 0
+            for f in files { bytes += (try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0 }
+            let share = UIActivityViewController(activityItems: files, applicationActivities: nil)
+            if let pop = share.popoverPresentationController {
+                pop.sourceView = vc.view
+                pop.sourceRect = CGRect(x: vc.view.bounds.midX, y: vc.view.bounds.maxY - 120, width: 1, height: 1)
+            }
+            vc.present(share, animated: true)
+            call.resolve(["shown": true, "files": files.count, "bytes": bytes])
+        }
+    }
+
+    /// Delete one recording (`id`), or all of them.
+    @objc func diagDelete(_ call: CAPPluginCall) {
+        let id = call.getString("id").map { Self.diagId($0) }
+        DispatchQueue.main.async {
+            if id == nil || self.diag?.id == id { self.diagEnd(why: "deleted") }
+            if let i = id {
+                try? FileManager.default.removeItem(at: Self.diagRoot().appendingPathComponent(i, isDirectory: true))
+            } else {
+                try? FileManager.default.removeItem(at: Self.diagRoot())
+            }
+            call.resolve(["freeBytes": Double(Self.diagFree())])
+        }
+    }
+
+    /// The depth picture the scan is about to use, kept as the sensor gave it.
+    private func diagDepth(_ r: DiagRecorder, frame: ARFrame, depthMap: CVPixelBuffer, conf: CVPixelBuffer?, w: Int, h: Int, k: [Float], toScene: simd_float4x4) {
+        var d = [Float](repeating: 0, count: w * h)
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        if let base = CVPixelBufferGetBaseAddress(depthMap) {
+            let rowBytes = CVPixelBufferGetBytesPerRow(depthMap)
+            for y in 0..<h {
+                let row = base.advanced(by: y * rowBytes).assumingMemoryBound(to: Float32.self)
+                for x in 0..<w { d[y * w + x] = row[x] }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(depthMap, .readOnly)
+        var c: [UInt8]? = nil
+        if let cm = conf, CVPixelBufferGetWidth(cm) == w, CVPixelBufferGetHeight(cm) == h {
+            CVPixelBufferLockBaseAddress(cm, .readOnly)
+            if let base = CVPixelBufferGetBaseAddress(cm) {
+                let rowBytes = CVPixelBufferGetBytesPerRow(cm)
+                var a = [UInt8](repeating: 0, count: w * h)
+                for y in 0..<h {
+                    let row = base.advanced(by: y * rowBytes).assumingMemoryBound(to: UInt8.self)
+                    for x in 0..<w { a[y * w + x] = row[x] }
+                }
+                c = a
+            }
+            CVPixelBufferUnlockBaseAddress(cm, .readOnly)
+        }
+        let (trk, why) = Self.diagTracking(frame.camera.trackingState)
+        let K = frame.camera.intrinsics
+        let res = frame.camera.imageResolution
+        let light = Float(frame.lightEstimate?.ambientIntensity ?? -1)
+        let feat = Int32(frame.rawFeaturePoints?.points.count ?? -1)
+        r.depth(DiagRecorder.Depth(
+            t: frame.timestamp, w: w, h: h, tracking: trk, reason: why,
+            mapping: UInt8(clamping: frame.worldMappingStatus.rawValue), epoch: Int32(mapEpoch),
+            k: k, img: [Float(res.width), Float(res.height)], kFull: [K[0][0], K[1][1], K[2][0], K[2][1]],
+            cam: Self.diagCols(frame.camera.transform), scene: Self.diagCols(toScene),
+            light: light, feat: feat, depth: d, conf: c))
+        // room left on the phone, looked at every few seconds: recording stops before the phone is full
+        if frame.timestamp - diagFreeT > 5 {
+            diagFreeT = frame.timestamp
+            let free = Self.diagFree()
+            if free >= 0 && free < Self.diagMinFree { diagEnd(why: "full") }
+        }
+    }
+
     // MARK: lifecycle
 
     @objc func isAvailable(_ call: CAPPluginCall) {
@@ -257,6 +563,7 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
     }
 
     private func teardown() {
+        diagEnd(why: "stopped")
         guard let v = sceneView else { return }
         v.session.pause()
         v.session.delegate = nil
@@ -318,9 +625,11 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
             interruptCam = lastCamScene
             interruptTime = lastFrameTime
         }
+        diag?.note(t: ProcessInfo.processInfo.systemUptime, json: "{\"k\":\"interrupted\"}")
     }
 
     public func sessionInterruptionEnded(_ session: ARSession) {
+        diag?.note(t: ProcessInfo.processInfo.systemUptime, json: "{\"k\":\"interruptionEnded\"}")
     }
 
     public func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool {
@@ -328,6 +637,7 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
     }
 
     public func session(_ session: ARSession, didFailWithError error: Error) {
+        diag?.note(t: ProcessInfo.processInfo.systemUptime, json: "{\"k\":\"sessionFailed\"}")
         mapEpoch += 1
         lostCount += 1
         noCarry = true
@@ -335,6 +645,13 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
 
     public func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let t = frame.timestamp
+        // (the recording, when on: the phone's pose at every camera frame)
+        if let r = diag {
+            let (trk, why) = Self.diagTracking(frame.camera.trackingState)
+            r.pose(t: t, cam: Self.diagCols(frame.camera.transform), tracking: trk, reason: why,
+                   mapping: UInt8(clamping: frame.worldMappingStatus.rawValue), epoch: Int32(mapEpoch),
+                   feat: Int32(frame.rawFeaturePoints?.points.count ?? -1), light: Float(frame.lightEstimate?.ambientIntensity ?? -1))
+        }
         var isInit = false
         if case .limited(let why0) = frame.camera.trackingState, case .initializing = why0 { isInit = true }
         // Looking for its old map (see `relocalizeOn`): give up after a while; note when it's found.
@@ -789,6 +1106,8 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
             let cx = K[2][0] * sx
             let cy = K[2][1] * sy
             guard fx > 1, fy > 1 else { call.reject("Bad camera intrinsics"); return }
+            // (the recording, when on: this depth picture as the sensor gave it; nothing below changes)
+            if let r = self.diag { self.diagDepth(r, frame: frame, depthMap: depthMap, conf: dd.confidenceMap, w: w, h: h, k: [fx, fy, cx, cy], toScene: toScene) }
             let camP = toScene.columns.3
             // a square grid round the camera, on the scene's own lattice (so pictures line up)
             let half = Int((reach / cell).rounded(.up))
