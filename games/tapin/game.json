@@ -2,7 +2,7 @@
   "name": "Tap-In: AI Green Reading",
   "displayName": "Tap-In",
   "bundleId": "elevatr.llc.tapin",
-  "version": "0.14.8",
+  "version": "0.14.9",
   "orientation": "portrait",
   "backgroundColor": "#07140e",
   "hideStatusBar": false,
@@ -33,7 +33,8 @@
         "native/ios/TapInBridgeViewController.swift",
         "native/ios/ARReadViewController.swift",
         "native/ios/ArPuttPlugin.swift",
-        "native/ios/DiagRecorder.swift"
+        "native/ios/DiagRecorder.swift",
+        "native/ios/StepWatch.swift"
       ],
       "bridgeViewController": "TapInBridgeViewController",
       "plist": {

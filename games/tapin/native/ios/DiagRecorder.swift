@@ -15,6 +15,11 @@ import Foundation
 /// A long recording is cut into parts of `partBytes` (18 MB: what can be attached to a message),
 /// each whole in itself. Everything is written on its own queue; if the phone can't keep up, depth
 /// pictures are dropped and counted, never the scan held up.
+///
+/// The drift project (phase B) adds: a camera picture about once a second (kind 5, a JPEG with its
+/// pose and lens numbers, for seeing what the camera saw and for finding cups later); the phone's
+/// smoothed depth picture beside the raw one now and then (kind 6, laid out as a depth picture);
+/// and, when the recording stops, a note of what was kept and what was dropped.
 final class DiagRecorder {
     static let magic = "TPINREC1"
     /// one unit of a kept depth value, metres
@@ -64,6 +69,12 @@ final class DiagRecorder {
     private var nNotes = 0
     private var nDropped = 0
     private var nPending = 0
+    private var nCams = 0
+    private var nCamsDropped = 0
+    private var nCamPending = 0
+    private var nSmooth = 0
+    /// the latest time written (the closing note is put at it)
+    private var lastT: Double = 0
     private var failed = false
     private var deflated = false
 
@@ -82,17 +93,51 @@ final class DiagRecorder {
     // MARK: what the plugin calls
 
     /// A depth picture the scan is about to use. Returns at once; packed and written on the queue.
-    func depth(_ f: Depth) {
+    /// `smooth`: the phone's smoothed depth picture of the same camera frame (kept beside the raw
+    /// one, never in its place; dropped first if the phone can't keep up, and not counted as a drop).
+    func depth(_ f: Depth, smooth: Bool = false) {
         lock.lock()
-        if nPending >= 6 || failed { nDropped += 1; lock.unlock(); return }
+        if nPending >= (smooth ? 3 : 6) || failed {
+            if !smooth { nDropped += 1 }
+            lock.unlock()
+            return
+        }
         nPending += 1
         lock.unlock()
         q.async {
             defer { self.lock.lock(); self.nPending -= 1; self.lock.unlock() }
             if self.stopped { return }
             let rec = DiagRecorder.depthRecord(f)
-            self.count { self.nFrames += 1; if rec.deflated { self.deflated = true } }
-            self.append(kind: 1, payload: rec.data)
+            self.count {
+                if smooth { self.nSmooth += 1 } else { self.nFrames += 1 }
+                if rec.deflated { self.deflated = true }
+            }
+            self.lastT = f.t
+            self.append(kind: smooth ? 6 : 1, payload: rec.data)
+            self.flush()
+        }
+    }
+
+    /// A camera picture (a JPEG, as the sensor has it: not turned upright), with the lens numbers
+    /// for its own size (fx, fy, cx, cy) and the camera's pose in ARKit's world and in the scene.
+    func picture(t: Double, w: Int, h: Int, k: [Float], cam: [Float], scene: [Float], jpeg: Data) {
+        lock.lock()
+        if nCamPending >= 2 || failed { nCamsDropped += 1; lock.unlock(); return }
+        nCamPending += 1
+        lock.unlock()
+        q.async {
+            defer { self.lock.lock(); self.nCamPending -= 1; self.lock.unlock() }
+            if self.stopped { return }
+            var p = LE()
+            p.f64(t)
+            p.u16(UInt16(clamping: w)); p.u16(UInt16(clamping: h))
+            for i in 0..<4 { p.f32(i < k.count ? k[i] : 0) }
+            for i in 0..<16 { p.f32(i < cam.count ? cam[i] : 0) }
+            for i in 0..<16 { p.f32(i < scene.count ? scene[i] : 0) }
+            p.u32(UInt32(jpeg.count))
+            p.d.append(jpeg)
+            self.count { self.nCams += 1 }
+            self.append(kind: 5, payload: p.d)
             self.flush()
         }
     }
@@ -107,6 +152,7 @@ final class DiagRecorder {
             p.u8(tracking); p.u8(reason); p.u8(mapping); p.u8(0)
             p.i32(epoch); p.i32(feat); p.f32(light)
             self.count { self.nPoses += 1 }
+            self.lastT = t
             self.append(kind: 2, payload: p.d)
         }
     }
@@ -141,6 +187,11 @@ final class DiagRecorder {
     func stop() -> [String: Any] {
         q.sync {
             if self.stopped { return }
+            // (the recording's last word: what was kept and what was dropped, so the files say it themselves)
+            var p = LE()
+            p.f64(self.lastT)
+            p.d.append(contentsOf: Array(self.closingNote().utf8))
+            self.append(kind: 4, payload: p.d)
             self.flush()
             self.closePart()
             self.stopped = true
@@ -151,7 +202,15 @@ final class DiagRecorder {
     var stats: [String: Any] {
         lock.lock(); defer { lock.unlock() }
         return ["id": id, "bytes": nBytes, "frames": nFrames, "poses": nPoses, "motion": nMotion, "notes": nNotes,
-                "dropped": nDropped, "parts": partNoSeen, "failed": failed, "deflated": deflated]
+                "dropped": nDropped, "parts": partNoSeen, "failed": failed, "deflated": deflated,
+                "cams": nCams, "camsDropped": nCamsDropped, "smooth": nSmooth]
+    }
+
+    /// What was kept and what was dropped, as the note the recording ends with.
+    private func closingNote() -> String {
+        lock.lock(); defer { lock.unlock() }
+        return "{\"k\":\"recStats\",\"by\":\"phone\",\"frames\":\(nFrames),\"poses\":\(nPoses),\"motion\":\(nMotion),\"notes\":\(nNotes),"
+            + "\"dropped\":\(nDropped),\"cams\":\(nCams),\"camsDropped\":\(nCamsDropped),\"smooth\":\(nSmooth),\"parts\":\(partNoSeen)}"
     }
     private var partNoSeen = 0
 

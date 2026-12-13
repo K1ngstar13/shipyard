@@ -4,6 +4,7 @@ import Capacitor
 import ARKit
 import SceneKit
 import CoreImage
+import ImageIO
 import ReplayKit
 import AudioToolbox
 import CoreMotion
@@ -201,6 +202,17 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
     private var relocSince: TimeInterval = 0
     private var relocalized = 0
     private static let relocGiveUp: TimeInterval = 8.0
+    // Sudden steps of the phone's own position (the drift project, phase B; StepWatch.swift). The
+    // phone's map drifts as it is walked, and when the phone notices it takes the drift back all at
+    // once, between camera frames, with tracking "normal" throughout: 8 to 22 cm on Ryan's carpet.
+    // Every camera frame goes through the watch while tracking is normal and the map is the same
+    // map; each step found is counted, told in the status (the last few, in the scene) and written
+    // into the recording. Nothing else here acts on one: what a step means for a scan is the web
+    // layer's business.
+    private var stepper = StepWatch()
+    private var stepEpoch = 0
+    private var stepCount = 0
+    private var stepList: [[String: Any]] = []
 
     // MARK: the raw LiDAR recording (0.14.7; DiagRecorder.swift writes it, src/ar/rawRec.ts reads it)
 
@@ -219,6 +231,16 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
     private var diagFreeT: TimeInterval = 0
     /// recording stops by itself when the phone has less room than this left, bytes
     private static let diagMinFree: Int64 = 500_000_000
+    // (the drift project, phase B) Also kept while recording: a camera picture every `diagCamEvery`
+    // seconds (0: none), `diagCamW` pixels wide; the scan's anchors whenever ARKit moves one; the
+    // phone's smoothed depth beside the raw, one picture in five, when the session has it on.
+    private var diagCamEvery: TimeInterval = 1.0
+    private var diagCamW = 960
+    private var diagCamT: TimeInterval = 0
+    private var diagCamBusy = false
+    private var diagAnchorT: TimeInterval = 0
+    private var diagAnchorLast: [String: (Double, Double, Double)] = [:]
+    private var diagDepthN = 0
 
     private static func diagRoot() -> URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -278,6 +300,98 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         }
     }
 
+    /// Something the phone itself did or saw (a sudden step, the scene carried, its place lost or
+    /// found, an anchor moved), into the recording. `t`: the camera's clock.
+    private func diagEvent(_ k: String, t: TimeInterval, _ data: [String: Any] = [:]) {
+        guard let r = diag else { return }
+        var o = data
+        o["k"] = k
+        o["by"] = "phone"
+        // (a number that isn't one would stop the JSON being made at all: then nothing is written)
+        guard JSONSerialization.isValidJSONObject(o), let d = try? JSONSerialization.data(withJSONObject: o), let js = String(data: d, encoding: .utf8) else { return }
+        r.note(t: t, json: js)
+    }
+
+    /// The scan's anchors, where ARKit has them now (in the scene), and the map each was set down in.
+    private func lockList(_ frame: ARFrame) -> [[String: Any]] {
+        if locks.isEmpty { return [] }
+        var now: [UUID: simd_float4x4] = [:]
+        for a in frame.anchors where !(a is ARMeshAnchor) { now[a.identifier] = a.transform }
+        var out: [[String: Any]] = []
+        for (lockId, l) in locks {
+            let tr = now[l.anchor.identifier] ?? l.anchor.transform
+            let p = simd_mul(deltaInv, tr.columns.3)
+            out.append(["id": lockId, "e": Double(p.x), "n": Double(-p.z), "u": Double(p.y), "epoch": l.epoch])
+        }
+        return out
+    }
+
+    /// The scan's anchors into the recording: each when it is new and whenever ARKit has moved it
+    /// by 2 mm, looked at once a second. (Whether ARKit moves them at all when it corrects its map
+    /// is one of the things the recording is for.)
+    private func diagAnchors(_ frame: ARFrame) {
+        let t = frame.timestamp
+        guard diag != nil, !locks.isEmpty, t - diagAnchorT >= 1.0 else { return }
+        diagAnchorT = t
+        var rows: [[Any]] = []
+        for l in lockList(frame) {
+            guard let id = l["id"] as? String, let e = l["e"] as? Double, let n = l["n"] as? Double, let u = l["u"] as? Double, let ep = l["epoch"] as? Int else { continue }
+            if let was = diagAnchorLast[id] {
+                let dx = was.0 - e
+                let dy = was.1 - n
+                let dz = was.2 - u
+                if (dx * dx + dy * dy + dz * dz).squareRoot() < 0.002 { continue }
+            }
+            diagAnchorLast[id] = (e, n, u)
+            rows.append([id, (e * 10000).rounded() / 10000, (n * 10000).rounded() / 10000, (u * 10000).rounded() / 10000, ep])
+        }
+        if !rows.isEmpty { diagEvent("anchors", t: t, ["a": rows, "epoch": mapEpoch]) }
+    }
+
+    /// The camera's picture into the recording, every `diagCamEvery` seconds: as the sensor has it
+    /// (not turned upright), made smaller, with the lens numbers for its own size and the camera's pose.
+    private func diagCam(_ r: DiagRecorder, frame: ARFrame) {
+        let t = frame.timestamp
+        guard diagCamEvery > 0, !diagCamBusy, t - diagCamT >= diagCamEvery else { return }
+        let img = CIImage(cvPixelBuffer: frame.capturedImage)
+        let res = frame.camera.imageResolution
+        guard img.extent.width > 1, res.width > 0, res.height > 0 else { return }
+        diagCamT = t
+        let scale = min(1.0, CGFloat(diagCamW) / img.extent.width)
+        let small = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let w = Int(small.extent.width.rounded())
+        let h = Int(small.extent.height.rounded())
+        let K = frame.camera.intrinsics
+        let sx = Float(w) / Float(res.width)
+        let sy = Float(h) / Float(res.height)
+        let k: [Float] = [K[0][0] * sx, K[1][1] * sy, K[2][0] * sx, K[2][1] * sy]
+        let cam = Self.diagCols(frame.camera.transform)
+        let scene = Self.diagCols(simd_mul(deltaInv, frame.camera.transform))
+        let ctx = ci
+        diagCamBusy = true
+        DispatchQueue.global(qos: .utility).async {
+            let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+            let data = ctx.jpegRepresentation(of: small, colorSpace: CGColorSpaceCreateDeviceRGB(), options: [quality: 0.55])
+            if let d = data { r.picture(t: t, w: w, h: h, k: k, cam: cam, scene: scene, jpeg: d) }
+            DispatchQueue.main.async { self.diagCamBusy = false }
+        }
+    }
+
+    /// A sudden step the watch has found: counted, kept for the status (in the scene: east, north,
+    /// up) and written into the recording.
+    private func stepFound(_ sp: StepWatch.Step) {
+        stepCount += 1
+        let v = simd_mul(deltaInv, SIMD4<Float>(sp.dx, sp.dy, sp.dz, 0))
+        let one: [String: Any] = [
+            "i": stepCount, "t0": sp.t0, "t": sp.t,
+            "e": Double(v.x), "n": Double(-v.z), "u": Double(v.y), "m": Double(sp.m),
+            "yawDeg": Double(sp.yaw) * 180 / Double.pi, "frames": sp.frames, "long": sp.long, "epoch": mapEpoch,
+        ]
+        stepList.append(one)
+        if stepList.count > 12 { stepList.removeFirst() }
+        diagEvent("step", t: sp.t, one)
+    }
+
     /// Stops the recording, if one is on. Returns what was kept.
     @discardableResult
     private func diagEnd(why: String) -> [String: Any]? {
@@ -292,6 +406,9 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         let id = Self.diagId(call.getString("id") ?? "")
         let note = call.getString("note") ?? ""
         let app = call.getString("app") ?? ""
+        // (a camera picture every so many seconds, 0 for none; and how wide, in pixels)
+        let camEvery = max(0.0, min(60.0, call.getDouble("cam") ?? 1.0))
+        let camW = max(320, min(1920, call.getInt("camW") ?? 960))
         DispatchQueue.main.async {
             self.diagEnd(why: "")
             let free = Self.diagFree()
@@ -311,8 +428,9 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
                 return acc + String(UnicodeScalar(UInt8(v)))
             }
             let head: [String: Any] = [
-                "v": 1, "id": id, "t0": ProcessInfo.processInfo.systemUptime, "wall": Date().timeIntervalSince1970,
+                "v": 2, "id": id, "t0": ProcessInfo.processInfo.systemUptime, "wall": Date().timeIntervalSince1970,
                 "depthUnitM": DiagRecorder.depthUnit, "device": model, "os": UIDevice.current.systemVersion, "app": app, "note": note,
+                "camEvery": camEvery, "camW": camW,
             ]
             guard let r = DiagRecorder(dir: root.appendingPathComponent(id, isDirectory: true), id: id, head: head) else {
                 call.reject("Couldn't start the recording")
@@ -321,6 +439,13 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
             self.diag = r
             self.diagWhy = ""
             self.diagFreeT = 0
+            self.diagCamEvery = camEvery
+            self.diagCamW = camW
+            self.diagCamT = 0
+            self.diagCamBusy = false
+            self.diagAnchorT = 0
+            self.diagAnchorLast = [:]
+            self.diagDepthN = 0
             // the motion sensors, 100 times a second (the same clock as the camera's frames)
             if self.diagMotion.isDeviceMotionAvailable {
                 self.diagMotion.deviceMotionUpdateInterval = 1.0 / 100.0
@@ -455,7 +580,8 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
     }
 
     /// The depth picture the scan is about to use, kept as the sensor gave it.
-    private func diagDepth(_ r: DiagRecorder, frame: ARFrame, depthMap: CVPixelBuffer, conf: CVPixelBuffer?, w: Int, h: Int, k: [Float], toScene: simd_float4x4) {
+    /// `smooth`: this is the phone's smoothed depth of the same frame, kept beside the raw one.
+    private func diagDepth(_ r: DiagRecorder, frame: ARFrame, depthMap: CVPixelBuffer, conf: CVPixelBuffer?, w: Int, h: Int, k: [Float], toScene: simd_float4x4, smooth: Bool = false) {
         var d = [Float](repeating: 0, count: w * h)
         CVPixelBufferLockBaseAddress(depthMap, .readOnly)
         if let base = CVPixelBufferGetBaseAddress(depthMap) {
@@ -490,7 +616,8 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
             mapping: UInt8(clamping: frame.worldMappingStatus.rawValue), epoch: Int32(mapEpoch),
             k: k, img: [Float(res.width), Float(res.height)], kFull: [K[0][0], K[1][1], K[2][0], K[2][1]],
             cam: Self.diagCols(frame.camera.transform), scene: Self.diagCols(toScene),
-            light: light, feat: feat, depth: d, conf: c))
+            light: light, feat: feat, depth: d, conf: c), smooth: smooth)
+        if smooth { return }
         // room left on the phone, looked at every few seconds: recording stops before the phone is full
         if frame.timestamp - diagFreeT > 5 {
             diagFreeT = frame.timestamp
@@ -512,6 +639,8 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
     }
 
     @objc func start(_ call: CAPPluginCall) {
+        // (asked for only when the raw recording is on: the phone's smoothed depth as well as the raw, to set the two against each other)
+        let smoothed = call.getBool("smoothed") ?? false
         DispatchQueue.main.async {
             guard ARWorldTrackingConfiguration.isSupported else { call.reject("AR isn't supported on this device"); return }
             self.teardown()
@@ -542,6 +671,7 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
             let lidar = ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
             if lidar { cfg.sceneReconstruction = .mesh }
             if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) { cfg.frameSemantics.insert(.sceneDepth) }
+            if smoothed, ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) { cfg.frameSemantics.insert(.smoothedSceneDepth) }
             v.session.run(cfg, options: [.resetTracking, .removeExistingAnchors])
 
             self.sceneView = v
@@ -593,6 +723,10 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         relocSince = 0
         relocalized = 0
         interruptTime = 0
+        stepper.reset()
+        stepEpoch = 0
+        stepCount = 0
+        stepList = []
         cams = []
         if let web = bridge?.webView {
             web.isOpaque = true
@@ -666,6 +800,7 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
                     lostCount += 1
                     noCarry = true
                     mapEpoch += 1
+                    diagEvent("gaveUp", t: t, ["epoch": mapEpoch])
                     DispatchQueue.main.async { v.session.run(cfg, options: [.resetTracking]) }
                 }
             } else if relocSince != 0 {
@@ -676,6 +811,7 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
                     justFound = true
                     interrupted = false
                     interruptCam = nil
+                    diagEvent("found", t: t, ["epoch": mapEpoch])
                 }
             }
         }
@@ -714,6 +850,7 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
                     if !noCarry { lostCount += 1 }
                     noCarry = true
                     mapEpoch += 1
+                    diagEvent("mapLost", t: t, ["epoch": mapEpoch, "movedM": Double(moved), "turnedDeg": Double(turned), "gapS": gap])
                 } else {
                     // Carried by heading and position only. Which way is down comes from the new
                     // map, not the old: both feel gravity directly, and tying them together through
@@ -738,6 +875,7 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
                     carried += 1
                     mapEpoch += 1
                     camScene = simd_mul(deltaInv, frame.camera.transform)
+                    diagEvent("carried", t: t, ["epoch": mapEpoch, "movedM": Double(moved), "turnedDeg": Double(turned), "gapS": gap, "yawDeg": Double(yaw) * 180 / Double.pi])
                 }
                 // (the restart after the interruption has been dealt with, one way or the other)
                 interrupted = false
@@ -755,6 +893,22 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
             lastCamScene = camScene
             lastWasInit = isInit
             lastFrameTime = t
+        }
+        // Sudden steps of the phone's own position (see `stepper`): looked for while tracking is
+        // normal and the map is the same map. A restart of the map is not a step (that is above).
+        var trackingNormal = false
+        if case .normal = frame.camera.trackingState { trackingNormal = true }
+        if trackingNormal && mapEpoch == stepEpoch && !looking && !justFound {
+            let c = frame.camera.transform.columns
+            if let sp = stepper.update(t: t, x: c.3.x, y: c.3.y, z: c.3.z, r0: (c.0.x, c.1.x, c.2.x), r2: (c.0.z, c.1.z, c.2.z)) { stepFound(sp) }
+        } else {
+            stepper.reset()
+            stepEpoch = mapEpoch
+        }
+        // (the recording, when on: the scan's anchors when ARKit moves one, and a camera picture now and then)
+        if let r = diag {
+            diagAnchors(frame)
+            diagCam(r, frame: frame)
         }
         if t - lastStatusT > 0.4 {
             lastStatusT = t
@@ -798,21 +952,25 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
             // where the camera points, in the pinned scene frame (east, north): for the scan map's arrow
             let fw = simd_mul(deltaInv, SIMD4<Float>(-m.columns.2.x, -m.columns.2.y, -m.columns.2.z, 0))
             let drift = pinDrift
-            // the scan's anchors, where ARKit has them now (in the scene)
-            var lockList: [[String: Any]] = []
-            for (lockId, l) in locks {
-                let tr = frame.anchors.first(where: { $0.identifier == l.anchor.identifier })?.transform ?? l.anchor.transform
-                let p = simd_mul(deltaInv, tr.columns.3)
-                lockList.append(["id": lockId, "e": Double(p.x), "n": Double(-p.z), "u": Double(p.y), "epoch": l.epoch])
-            }
-            notifyListeners("status", data: [
+            var st: [String: Any] = [
                 "tracking": state, "reason": reason, "lidar": hasLidar, "meshes": meshes,
                 "e": Double(cp.x), "n": Double(-cp.z), "u": Double(cp.y),
                 "pitchDown": Double(pitchDown), "drift": Double(drift), "pinned": pinAnchor != nil,
                 "fe": Double(fw.x), "fn": Double(-fw.z),
                 "why": why, "epoch": mapEpoch, "light": light, "carried": carried, "lost": lostCount,
-                "locks": lockList, "relocalized": relocalized, "looking": looking,
-            ])
+                "relocalized": relocalized, "looking": looking,
+            ]
+            // the scan's anchors, where ARKit has them now (in the scene)
+            st["locks"] = lockList(frame)
+            // (the drift project, phase B) the camera's clock; how well ARKit says it knows the place
+            // (0 not at all, 1 limited, 2 extending, 3 mapped); how many points it is holding on to;
+            // and the sudden steps of its own position so far, with the last few
+            st["t"] = t
+            st["mapping"] = frame.worldMappingStatus.rawValue
+            st["feat"] = frame.rawFeaturePoints?.points.count ?? -1
+            st["steps"] = stepCount
+            st["stepList"] = stepList
+            notifyListeners("status", data: st)
         }
 
         guard detectOn, !encoding, t - lastFrameT > (fastFrames ? 0.06 : 0.3) else { return }
@@ -1076,18 +1234,27 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         let cell = Float(max(0.05, min(0.5, call.getDouble("cell") ?? 0.1)))
         let reach = Float(max(1.0, min(5.0, call.getDouble("reach") ?? 3.6)))
         let minConf = UInt8(max(0, min(2, call.getInt("minConf") ?? 1)))
+        // (the whole-green scan asks for its anchors with each picture: where ARKit has them at this very frame)
+        let wantLocks = call.getBool("locks") ?? false
         DispatchQueue.main.async {
             guard let v = self.sceneView, let frame = v.session.currentFrame else { call.reject("AR isn't running"); return }
             var tracking = "limited"
             if case .normal = frame.camera.trackingState { tracking = "normal" }
             let camNow = simd_mul(self.deltaInv, frame.camera.transform).columns.3
             // (no depth in this frame, as happens for a moment now and then: an empty picture, not an error)
+            // (the drift project, phase B) with every picture: which of the phone's maps it is in, how
+            // well ARKit says it knows the place, how many points it holds on to, and its sudden steps so far
+            let mapNo = self.mapEpoch
+            let mapping = frame.worldMappingStatus.rawValue
+            let feat = frame.rawFeaturePoints?.points.count ?? -1
+            let stepsNow = self.stepCount
             let empty: [String: Any] = [
                 "cell": Double(cell), "nx": 0, "ny": 0, "e0": Double(camNow.x), "n0": Double(-camNow.z),
                 "heights": [Any](), "spread": [Any](),
                 "cam": ["e": Double(camNow.x), "n": Double(-camNow.z), "u": Double(camNow.y)],
                 "fe": 0.0, "fn": 0.0, "fu": 0.0, "t": frame.timestamp, "tracking": tracking,
                 "w": 0, "h": 0, "used": 0, "total": 0, "high": 0,
+                "epoch": mapNo, "mapping": mapping, "feat": feat, "steps": stepsNow,
             ]
             guard let dd = frame.sceneDepth else { call.resolve(empty); return }
             let depthMap = dd.depthMap
@@ -1107,7 +1274,16 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
             let cy = K[2][1] * sy
             guard fx > 1, fy > 1 else { call.reject("Bad camera intrinsics"); return }
             // (the recording, when on: this depth picture as the sensor gave it; nothing below changes)
-            if let r = self.diag { self.diagDepth(r, frame: frame, depthMap: depthMap, conf: dd.confidenceMap, w: w, h: h, k: [fx, fy, cx, cy], toScene: toScene) }
+            if let r = self.diag {
+                self.diagDepth(r, frame: frame, depthMap: depthMap, conf: dd.confidenceMap, w: w, h: h, k: [fx, fy, cx, cy], toScene: toScene)
+                // (the phone's smoothed depth of the same frame beside it, one picture in five, when the session has it on)
+                self.diagDepthN += 1
+                if self.diagDepthN % 5 == 0, let sm = frame.smoothedSceneDepth,
+                   CVPixelBufferGetPixelFormatType(sm.depthMap) == kCVPixelFormatType_DepthFloat32,
+                   CVPixelBufferGetWidth(sm.depthMap) == w, CVPixelBufferGetHeight(sm.depthMap) == h {
+                    self.diagDepth(r, frame: frame, depthMap: sm.depthMap, conf: sm.confidenceMap, w: w, h: h, k: [fx, fy, cx, cy], toScene: toScene, smooth: true)
+                }
+            }
             let camP = toScene.columns.3
             // a square grid round the camera, on the scene's own lattice (so pictures line up)
             let half = Int((reach / cell).rounded(.up))
@@ -1207,7 +1383,7 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
             let rt = simd_mul(self.deltaInv, SIMD4<Float>(m.columns.0.x, m.columns.0.y, m.columns.0.z, 0))
             let kk: [Double] = [Double(fx), Double(fy), Double(cx), Double(cy)]
             let im: [Double] = [Double(res.width), Double(res.height)]
-            call.resolve([
+            var out: [String: Any] = [
                 "re": Double(rt.x), "rn": Double(-rt.z), "ru": Double(rt.y), "k": kk, "img": im,
                 "cell": Double(cell), "nx": ox, "ny": oy,
                 "e0": Double(ce + Float(i0 - half) * cell), "n0": Double(cn + Float(j0 - half) * cell),
@@ -1216,7 +1392,10 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
                 "fe": Double(fw.x), "fn": Double(-fw.z), "fu": Double(fw.y),
                 "t": frame.timestamp, "tracking": tracking,
                 "w": w, "h": h, "used": used, "total": total, "high": high,
-            ])
+                "epoch": mapNo, "mapping": mapping, "feat": feat, "steps": stepsNow,
+            ]
+            if wantLocks { out["locks"] = self.lockList(frame) }
+            call.resolve(out)
         }
     }
 
