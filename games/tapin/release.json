@@ -7,7 +7,7 @@
     "url": "https://appstoreconnect.apple.com/apps/6823026046"
   },
   "next": null,
-  "updatedAt": "2026-12-13T02:32:18.174Z",
+  "updatedAt": "2026-12-13T02:35:21.222Z",
   "name": {
     "appStore": "Tap-In: AI Green Reading",
     "synced": true
@@ -19,22 +19,16 @@
     "reason": "Build 181 was uploaded to App Store Connect with elevatr.llc.tapin on 2026-10-15. Apple ties the app record, its TestFlight builds, and every future update to this ID, and it can never be changed or reused. Players never see it; they see the App Store name and the home-screen name, which you can still change."
   },
   "testflight": {
-    "state": "available",
-    "label": "On TestFlight: build 701 for 1 tester",
-    "detail": "",
-    "next": {
-      "title": "Install it on your iPhone",
-      "detail": "Open the TestFlight app signed in as kingr13@hotmail.com and tap Install. The first time, accept the TestFlight email invite.",
-      "blocking": false
-    },
-    "build": "701",
-    "processingState": "VALID",
-    "betaState": "READY_FOR_BETA_TESTING",
+    "state": "uploaded",
+    "label": "Build 711 uploaded, waiting for Apple to list it",
+    "detail": "A new build usually appears in App Store Connect within a few minutes.",
+    "next": null,
+    "build": "711",
+    "processingState": null,
+    "betaState": null,
     "group": "Elevatr Internal Testing",
-    "testers": [
-      "kingr13@hotmail.com"
-    ],
-    "version": "0.14.7",
-    "checkedAt": "2026-12-12T18:36:59.157Z"
+    "testers": [],
+    "version": "0.14.8",
+    "checkedAt": "2026-12-13T02:35:21.222Z"
   }
 }
