@@ -546,12 +546,19 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
     /// Everything in a recording's folder to the iPhone's share sheet, in one go.
     @objc func diagExport(_ call: CAPPluginCall) {
         let id = Self.diagId(call.getString("id") ?? "")
+        // (0.14.10) `ids`: several recordings' folders in one go (the living-room procedure's runs).
+        // Each recording's own files carry its name, and the app's files in it carry the run's label.
+        let more = (call.getArray("ids") ?? []).compactMap { $0 as? String }.map { Self.diagId($0) }
+        let ids: [String] = more.isEmpty ? [id] : more
         DispatchQueue.main.async {
             // (a recording still being made is closed first: its files are then whole)
-            if self.diag?.id == id { self.diagEnd(why: "sent") }
-            let dir = Self.diagRoot().appendingPathComponent(id, isDirectory: true)
-            let found = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? []
-            let files = found.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            if let cur = self.diag?.id, ids.contains(cur) { self.diagEnd(why: "sent") }
+            var files: [URL] = []
+            for one in ids {
+                let dir = Self.diagRoot().appendingPathComponent(one, isDirectory: true)
+                let found = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? []
+                files.append(contentsOf: found.sorted { $0.lastPathComponent < $1.lastPathComponent })
+            }
             guard !files.isEmpty, let vc = self.bridge?.viewController else { call.reject("Nothing recorded to send"); return }
             var bytes = 0
             for f in files { bytes += (try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0 }
