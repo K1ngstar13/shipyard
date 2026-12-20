@@ -509,12 +509,18 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
                     let files = (try? fm.contentsOfDirectory(at: d, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? []
                     var bytes = 0
                     var parts = 0
-                    for f in files {
-                        bytes += (try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                    // (0.14.12) each file's name and size, in name order: the lab sends one living-room run's files on their own
+                    var names: [String] = []
+                    var sizes: [Int] = []
+                    for f in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                        let n = (try? f.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                        bytes += n
+                        names.append(f.lastPathComponent)
+                        sizes.append(n)
                         if f.pathExtension == "tprec" { parts += 1 }
                     }
                     let made = (try? d.resourceValues(forKeys: [.creationDateKey]))?.creationDate?.timeIntervalSince1970 ?? 0
-                    out.append(["id": d.lastPathComponent, "bytes": bytes, "files": files.count, "parts": parts, "when": made, "on": d.lastPathComponent == cur])
+                    out.append(["id": d.lastPathComponent, "bytes": bytes, "files": files.count, "parts": parts, "when": made, "on": d.lastPathComponent == cur, "names": names, "sizes": sizes])
                 }
                 out.sort { (($0["when"] as? Double) ?? 0) > (($1["when"] as? Double) ?? 0) }
                 call.resolve(["list": out, "freeBytes": Double(Self.diagFree())])
@@ -550,6 +556,12 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         // Each recording's own files carry its name, and the app's files in it carry the run's label.
         let more = (call.getArray("ids") ?? []).compactMap { $0 as? String }.map { Self.diagId($0) }
         let ids: [String] = more.isEmpty ? [id] : more
+        // (0.14.12) `pick`: only these files, each as "<folder>/<file>" (one living-room run sent on its own); none: every file in the folders
+        var pick = Set<String>()
+        for p in (call.getArray("pick") ?? []).compactMap({ $0 as? String }) {
+            guard let cut = p.firstIndex(of: "/") else { continue }
+            pick.insert(Self.diagId(String(p[..<cut])) + "/" + Self.diagFile(String(p[p.index(after: cut)...])))
+        }
         DispatchQueue.main.async {
             // (a recording still being made is closed first: its files are then whole)
             if let cur = self.diag?.id, ids.contains(cur) { self.diagEnd(why: "sent") }
@@ -557,7 +569,8 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
             for one in ids {
                 let dir = Self.diagRoot().appendingPathComponent(one, isDirectory: true)
                 let found = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])) ?? []
-                files.append(contentsOf: found.sorted { $0.lastPathComponent < $1.lastPathComponent })
+                let wanted = pick.isEmpty ? found : found.filter { pick.contains(one + "/" + $0.lastPathComponent) }
+                files.append(contentsOf: wanted.sorted { $0.lastPathComponent < $1.lastPathComponent })
             }
             guard !files.isEmpty, let vc = self.bridge?.viewController else { call.reject("Nothing recorded to send"); return }
             var bytes = 0
