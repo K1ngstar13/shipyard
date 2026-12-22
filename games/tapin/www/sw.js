@@ -19,7 +19,7 @@ self.addEventListener("install", (e) => {
 
 self.addEventListener("activate", (e) => {
   e.waitUntil((async () => {
-    for (const k of await caches.keys()) if (k !== VERSION) await caches.delete(k);
+    for (const k of await caches.keys()) if (k.startsWith("tapin-v") && k !== VERSION) await caches.delete(k);
     await self.clients.claim();
   })());
 });
@@ -34,7 +34,7 @@ self.addEventListener("fetch", (e) => {
     e.respondWith((async () => {
       try {
         const r = await fetch(req);
-        (await caches.open(VERSION)).put("./index.html", r.clone());
+        if (r.ok && r.headers.get("content-type")?.includes("text/html")) await (await caches.open(VERSION)).put("./index.html", r.clone());
         return r;
       } catch {
         return (await caches.match("./index.html")) || (await caches.match("./")) || Response.error();
