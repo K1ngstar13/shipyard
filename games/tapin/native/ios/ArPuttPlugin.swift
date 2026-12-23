@@ -145,6 +145,9 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
     /// where the pinned spot was in ARKit's world when it was pinned, and how far ARKit has moved it since
     private var pinWorld0 = SIMD3<Float>(0, 0, 0)
     private var pinDrift: Float = 0
+    /// the tip ARKit has given the pinned anchor (a slope, east and north), and whether it is kept out of the scene (`pin`'s `level`; on unless told otherwise)
+    private var pinTip = SIMD2<Float>(0, 0)
+    private var keepLevel = true
     /// scene frame → current world, and back
     private var delta = matrix_identity_float4x4
     private var deltaInv = matrix_identity_float4x4
@@ -726,6 +729,8 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         pin0 = matrix_identity_float4x4
         pinWorld0 = SIMD3<Float>(0, 0, 0)
         pinDrift = 0
+        pinTip = SIMD2<Float>(0, 0)
+        keepLevel = true
         delta = matrix_identity_float4x4
         deltaInv = matrix_identity_float4x4
         locks = [:]
@@ -837,7 +842,17 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         }
         let looking = relocalizeOn && isReloc
         if let a = pinAnchor, let cur = frame.anchors.first(where: { $0.identifier == a.identifier }) {
-            let d = simd_mul(cur.transform, simd_inverse(pin0))
+            let full = simd_mul(cur.transform, simd_inverse(pin0))
+            // The scene follows its anchor's place and its turn about the vertical, never its tip: ARKit
+            // tips an anchor when it corrects it, its world stays level (see `levelTurn`).
+            let d = keepLevel ? ArPuttPlugin.levelTurn(full, holding: pin0.columns.3) : full
+            // (how much of the scene's slope that is, rise per metre along its own east and north: told in the status, noted in a recording)
+            let up = simd_mul(simd_inverse(full), SIMD4<Float>(0, 1, 0, 0))
+            let tip = SIMD2<Float>(-up.x / up.y, up.z / up.y)
+            if simd_distance(tip, pinTip) > 0.0005 {
+                pinTip = tip
+                diagEvent("pinTip", t: t, ["eastPct": Double(tip.x) * 100, "northPct": Double(tip.y) * 100, "kept": !keepLevel])
+            }
             delta = d
             deltaInv = simd_inverse(d)
             root.simdTransform = d
@@ -892,6 +907,7 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
                     root.simdTransform = delta
                     pinAnchor = nil
                     pinDrift = 0
+                    pinTip = SIMD2<Float>(0, 0)
                     carried += 1
                     mapEpoch += 1
                     camScene = simd_mul(deltaInv, frame.camera.transform)
@@ -979,6 +995,7 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
                 "fe": Double(fw.x), "fn": Double(-fw.z),
                 "why": why, "epoch": mapEpoch, "light": light, "carried": carried, "lost": lostCount,
                 "relocalized": relocalized, "looking": looking,
+                "tip": Double(simd_length(pinTip)),
             ]
             // the scan's anchors, where ARKit has them now (in the scene)
             st["locks"] = lockList(frame)
@@ -1028,6 +1045,24 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         return ["e": Double(s.x), "n": Double(-s.z), "u": Double(s.y), "approx": approx]
     }
 
+    /// The same move with its tip left out: turned about the vertical only, and `p` (the anchor's spot
+    /// in the scene) still taken exactly where `m` takes it. ARKit's world is level by gravity; an
+    /// anchor it has corrected need not be. Taken whole, as until 0.14.14, the anchor's tip went into
+    /// every height and slope the web layer was given: -0.6 to +1.2 % along the putt in seven scans of
+    /// one floor (19 and 20 Dec 2026). The same sum as `levelled` in src/ar/level.ts.
+    static func levelTurn(_ m: simd_float4x4, holding p: SIMD4<Float>) -> simd_float4x4 {
+        let yaw = atan2(m.columns.2.x - m.columns.0.z, m.columns.0.x + m.columns.2.z)
+        let cy = cos(yaw)
+        let sy = sin(yaw)
+        var d = matrix_identity_float4x4
+        d.columns.0 = SIMD4<Float>(cy, 0, -sy, 0)
+        d.columns.2 = SIMD4<Float>(sy, 0, cy, 0)
+        let to = simd_mul(m, p)
+        let at = simd_mul(d, p)
+        d.columns.3 = SIMD4<Float>(to.x - at.x, to.y - at.y, to.z - at.z, 1)
+        return d
+    }
+
     /// Pin the scene to the real ground with an anchor at a spot given in scene metres. `move`: pin
     /// it here instead of where it was (each putt is pinned at its own ball, so ARKit's corrections
     /// turn about the putt being read, not about a spot across the green). The scene frame itself
@@ -1037,8 +1072,10 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
         let n = Float(call.getDouble("n") ?? 0)
         let u = Float(call.getDouble("u") ?? 0)
         let move = call.getBool("move") ?? false
+        let level = call.getBool("level") ?? true
         DispatchQueue.main.async {
             guard let v = self.sceneView else { call.reject("AR isn't running"); return }
+            self.keepLevel = level
             if let old = self.pinAnchor {
                 if !move { call.resolve(["pinned": true, "new": false]); return }
                 v.session.remove(anchor: old)
@@ -1053,6 +1090,7 @@ public class ArPuttPlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate, RPPre
             self.pin0 = t
             self.pinWorld0 = SIMD3<Float>(world.columns.3.x, world.columns.3.y, world.columns.3.z)
             self.pinDrift = 0
+            self.pinTip = SIMD2<Float>(0, 0)
             call.resolve(["pinned": true, "new": true])
         }
     }
